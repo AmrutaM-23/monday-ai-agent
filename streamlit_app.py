@@ -41,6 +41,10 @@ COLUMN_MAP = {
 # FETCH DATA
 # =====================================
 def fetch_board_data(board_id):
+    if not board_id:
+        st.error("❌ Please enter a valid Board ID")
+        return pd.DataFrame()
+
     query = """
     query ($board_id: ID!) {
       boards (ids: [$board_id]) {
@@ -59,12 +63,28 @@ def fetch_board_data(board_id):
 
     response = requests.post(
         API_URL,
-        json={"query": query, "variables": {"board_id": board_id}},
+        json={"query": query, "variables": {"board_id": int(board_id)}},
         headers=HEADERS
     )
 
-    data = response.json()
-    items = data["data"]["boards"][0]["items_page"]["items"]
+    result = response.json()
+
+    # ✅ HANDLE API ERRORS
+    if "errors" in result:
+        st.error(f"❌ Monday API error: {result['errors'][0]['message']}")
+        return pd.DataFrame()
+
+    boards = result.get("data", {}).get("boards", [])
+
+    if not boards:
+        st.error("❌ No boards found. Check Board ID or permissions.")
+        return pd.DataFrame()
+
+    items = boards[0].get("items_page", {}).get("items", [])
+
+    if not items:
+        st.warning("⚠️ Board has no items.")
+        return pd.DataFrame()
 
     rows = []
     for item in items:
@@ -74,6 +94,7 @@ def fetch_board_data(board_id):
         rows.append(row)
 
     return pd.DataFrame(rows)
+
 
 # =====================================
 # CLEAN DATA
@@ -139,9 +160,12 @@ DEALS_BOARD_ID = st.text_input("Enter Deals Board ID")
 
 if st.button("Load Data"):
     deals_df = fetch_board_data(DEALS_BOARD_ID)
-    clean_df, _ = clean_deals_data(deals_df)
-    st.session_state["data"] = clean_df
-    st.success("Data Loaded Successfully")
+
+    if not deals_df.empty:
+        clean_df, _ = clean_deals_data(deals_df)
+        st.session_state["data"] = clean_df
+        st.success("✅ Data Loaded Successfully")
+
 
 question = st.text_input("Ask a business question")
 
