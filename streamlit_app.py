@@ -1,54 +1,43 @@
 import streamlit as st
 import pandas as pd
-import os
 import requests
 import json
-from dotenv import load_dotenv
 from openai import OpenAI
 
 # =====================================
-# LOAD ENV
+# STREAMLIT SECRETS (CORRECT WAY)
 # =====================================
-load_dotenv()
-
-API_TOKEN = os.getenv("MONDAY_API_TOKEN")
-OPENAI_KEY = os.getenv("OPENAI_API_KEY")
+API_TOKEN = st.secrets["MONDAY_API_TOKEN"]
+OPENAI_KEY = st.secrets["OPENAI_API_KEY"]
 
 client = OpenAI(api_key=OPENAI_KEY)
 
 API_URL = "https://api.monday.com/v2"
+
 HEADERS = {
     "Authorization": API_TOKEN,
     "Content-Type": "application/json"
 }
 
+st.write("✅ Monday token loaded")
+
+# =====================================
+# COLUMN MAP (BUSINESS NAME → MONDAY COLUMN ID)
+# 👉 YOU MUST VERIFY THESE IDs MATCH YOUR BOARD
+# =====================================
 COLUMN_MAP = {
-    "deal_name": "Deal Name",
-    "owner": "Owner code",
-    "client_code": "Client Code",
-    "deal_status": "Deal Status",
-    "close_date": "Close Date (A)",
-    "closure_prob": "Closure Probability",
-    "revenue": "Masked Deal value",
-    "tentative_date": "Tentative Close Date",
-    "deal_stage": "Deal Stage",
-    "product": "Product deal",
-    "sector": "Sector/service",
-    "created_date": "Created Date"
+    "revenue": "masked_deal_value",   # example column ID
+    "sector": "sector_service",       # example column ID
 }
 
 # =====================================
-# FETCH DATA
+# FETCH DATA FROM MONDAY
 # =====================================
 def fetch_board_data(board_id):
-    if not board_id:
-        st.error("❌ Please enter a valid Board ID")
-        return pd.DataFrame()
-
     query = """
     query ($board_id: ID!) {
-      boards (ids: [$board_id]) {
-        items_page(limit: 500) {
+      boards(ids: [$board_id]) {
+        items_page(limit: 200) {
           items {
             name
             column_values {
@@ -67,34 +56,28 @@ def fetch_board_data(board_id):
         headers=HEADERS
     )
 
-    result = response.json()
+    data = response.json()
+    st.write("RAW API RESPONSE:", data)
 
-    # ✅ HANDLE API ERRORS
-    if "errors" in result:
-        st.error(f"❌ Monday API error: {result['errors'][0]['message']}")
+    if "errors" in data:
+        st.error(data["errors"])
         return pd.DataFrame()
 
-    boards = result.get("data", {}).get("boards", [])
-
-    if not boards:
-        st.error("❌ No boards found. Check Board ID or permissions.")
-        return pd.DataFrame()
-
-    items = boards[0].get("items_page", {}).get("items", [])
-
-    if not items:
-        st.warning("⚠️ Board has no items.")
-        return pd.DataFrame()
+    items = (
+        data.get("data", {})
+            .get("boards", [{}])[0]
+            .get("items_page", {})
+            .get("items", [])
+    )
 
     rows = []
     for item in items:
-        row = {"item_name": item["name"]}
+        row = {"deal_name": item["name"]}
         for col in item["column_values"]:
             row[col["id"]] = col["text"]
         rows.append(row)
 
     return pd.DataFrame(rows)
-
 
 # =====================================
 # CLEAN DATA
@@ -102,9 +85,11 @@ def fetch_board_data(board_id):
 def clean_deals_data(df):
     issues = []
 
-    for key, col in COLUMN_MAP.items():
-        if col in df.columns:
-            df.rename(columns={col: key}, inplace=True)
+    for business_col, col_id in COLUMN_MAP.items():
+        if col_id in df.columns:
+            df.rename(columns={col_id: business_col}, inplace=True)
+        else:
+            issues.append(f"Missing column: {business_col}")
 
     if "revenue" in df.columns:
         df["revenue"] = pd.to_numeric(df["revenue"], errors="coerce").fillna(0)
@@ -115,24 +100,29 @@ def clean_deals_data(df):
     return df, issues
 
 # =====================================
-# LLM LOGIC
+# LLM INTENT PARSING
 # =====================================
 def understand_question(question):
     prompt = f"""
-Extract intent and sector from this business question.
+You are a business analyst AI.
+
+Extract intent and sector.
 
 Question: "{question}"
 
-Return JSON only.
-Keys:
-- intent (pipeline / count)
-- sector (or null)
+Return JSON ONLY:
+{{
+  "intent": "pipeline | count",
+  "sector": "Energy | Mining | Powerline | null"
+}}
 """
+
     res = client.chat.completions.create(
         model="gpt-4o-mini",
         messages=[{"role": "user", "content": prompt}],
         temperature=0
     )
+
     return json.loads(res.choices[0].message.content)
 
 def answer_question(question, df):
@@ -140,32 +130,36 @@ def answer_question(question, df):
     intent = parsed.get("intent")
     sector = parsed.get("sector")
 
-    if sector:
+    if sector and "sector" in df.columns:
         df = df[df["sector"].str.lower() == sector.lower()]
 
-    if intent == "pipeline":
+    if intent == "pipeline" and "revenue" in df.columns:
         return f"💰 Pipeline Value: ₹{df['revenue'].sum():,.0f}"
 
     if intent == "count":
         return f"📊 Total Deals: {len(df)}"
 
-    return "Sorry, I couldn't understand that."
+    return "I couldn’t answer that with the available data."
 
 # =====================================
 # STREAMLIT UI
 # =====================================
 st.title("🤖 AI Business Intelligence Agent")
 
-DEALS_BOARD_ID = st.text_input("Enter Deals Board ID")
+board_id = st.text_input("Enter Deals Board ID")
 
 if st.button("Load Data"):
-    deals_df = fetch_board_data(DEALS_BOARD_ID)
+    df = fetch_board_data(board_id)
 
-    if not deals_df.empty:
-        clean_df, _ = clean_deals_data(deals_df)
+    if not df.empty:
+        clean_df, issues = clean_deals_data(df)
         st.session_state["data"] = clean_df
-        st.success("✅ Data Loaded Successfully")
+        st.success("✅ Data Loaded")
 
+        if issues:
+            st.warning("⚠️ Data Issues")
+            for i in issues:
+                st.write("-", i)
 
 question = st.text_input("Ask a business question")
 
